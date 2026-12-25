@@ -1,6 +1,6 @@
 """
-agent/rad_engine.py — Resource-Adaptive Decomposition Engine (Novel Contribution #2)
-=====================================================================================
+agent/rad_engine.py — Resource-Adaptive Decomposition (RAD) Engine
+===================================================================
 
 The RADEngine implements the resource-adaptive task decomposition algorithm.
 Given a plan step and the current resource state, it decides:
@@ -10,8 +10,12 @@ Given a plan step and the current resource state, it decides:
                        and truncate long messages while preserving command semantics.
   DEFERRED_EXECUTION — RAM is CRITICAL and the step cannot be safely split;
                        record as deferred (do not silently drop or corrupt).
-  RESOURCE_FAILURE   — RAM is CRITICAL AND CRITICAL sensor safety lock applies;
-                       raise immediately for safety-critical commands.
+  RESOURCE_FAILURE   — reserved: reported, never silently dropped (unused).
+
+Execution policies (RQ1 ablation, EXECUTION_POLICY):
+  fixed       RAD disabled — every step NORMAL_EXECUTION
+  rad         tiers applied to every step (safety lock ignored)
+  rad_safety  tiers applied, can_split=False steps always NORMAL (default)
 
 SubStep objects represent a decomposed fragment of a parent step.
 RADMetrics tracks all adaptation decisions for the session.
@@ -33,10 +37,13 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import List, Optional, Dict, Any
 
+from config import settings as cfg
 from core.logger import get_logger
 from core.resource_monitor import ResourceState
 
 logger = get_logger("RADEngine")
+
+EXECUTION_POLICIES = ("fixed", "rad", "rad_safety")
 
 
 class RADDecision(Enum):
@@ -166,9 +173,12 @@ class RADEngine:
     Record: Update RADMetrics counters after a decision is made.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, policy: Optional[str] = None) -> None:
         self.metrics = RADMetrics()
-        logger.info("[rad] RADEngine initialized")
+        self.policy = (policy or cfg.EXECUTION_POLICY).lower()
+        if self.policy not in EXECUTION_POLICIES:
+            raise ValueError(f"Unknown execution policy {self.policy!r}; choose {EXECUTION_POLICIES}")
+        logger.info("[rad] RADEngine initialized — policy=%s", self.policy)
 
     def decide(
         self,
@@ -192,8 +202,12 @@ class RADEngine:
         Returns:
             RADDecision enum value
         """
+        if self.policy == "fixed":
+            decision = RADDecision.NORMAL_EXECUTION
+            logger.debug("[rad] Step %s: policy=fixed → NORMAL_EXECUTION", step.step_id)
+
         # Safety lock: can_split=False steps always run at NORMAL
-        if not step.can_split:
+        elif self.policy == "rad_safety" and not step.can_split:
             decision = RADDecision.NORMAL_EXECUTION
             logger.debug(
                 "[rad] Step %s: can_split=False → NORMAL (safety lock)",

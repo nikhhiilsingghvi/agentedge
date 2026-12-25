@@ -96,7 +96,10 @@ if smbus2 and i2c_ok:
         print(f"{FAIL} I2C scan error: {exc}")
 
 # ── MPU6050 who_am_i ─────────────────────────────────────────────────────────
+# MPU-6050 answers 0x68; MPU-6500-family clones (common on GY-521 boards) answer 0x70.
+KNOWN_IMU_IDS = {0x68: "MPU-6050/6000", 0x70: "MPU-6500", 0x71: "MPU-9250", 0x73: "MPU-9255"}
 mpu_ok = False
+mpu_addr = 0x68
 if smbus2 and i2c_ok:
     print()
     for addr in (0x68, 0x69):
@@ -104,18 +107,20 @@ if smbus2 and i2c_ok:
             bus = smbus2.SMBus(1)
             who = bus.read_byte_data(addr, 0x75)
             bus.close()
-            if who == 0x68:
-                print(f"{PASS} MPU6050 WHO_AM_I=0x{who:02X} at 0x{addr:02X} ✓")
+            if who in KNOWN_IMU_IDS:
+                print(f"{PASS} IMU {KNOWN_IMU_IDS[who]} WHO_AM_I=0x{who:02X} at 0x{addr:02X} ✓")
                 mpu_ok = True
+                mpu_addr = addr
+                break
             else:
-                print(f"{WARN} Device at 0x{addr:02X}: WHO_AM_I=0x{who:02X} (expected 0x68)")
+                print(f"{WARN} Device at 0x{addr:02X}: unknown WHO_AM_I=0x{who:02X}")
         except OSError:
             pass   # not at this address
         except Exception as exc:
             print(f"{FAIL} Error reading WHO_AM_I at 0x{addr:02X}: {exc}")
 
 if not mpu_ok:
-    print(f"{FAIL} MPU6050 not found or WHO_AM_I mismatch")
+    print(f"{FAIL} IMU not found at 0x68/0x69 or unknown WHO_AM_I")
 
 # ── MPU6050 live accelerometer readings ───────────────────────────────────────
 if smbus2 and i2c_ok and mpu_ok:
@@ -123,12 +128,12 @@ if smbus2 and i2c_ok and mpu_ok:
     try:
         bus = smbus2.SMBus(1)
         # Wake sensor
-        bus.write_byte_data(0x68, 0x6B, 0x00)
+        bus.write_byte_data(mpu_addr, 0x6B, 0x00)
         time.sleep(0.1)
 
         def read16s(reg):
-            h = bus.read_byte_data(0x68, reg)
-            l = bus.read_byte_data(0x68, reg + 1)
+            h = bus.read_byte_data(mpu_addr, reg)
+            l = bus.read_byte_data(mpu_addr, reg + 1)
             v = (h << 8) | l
             return v - 65536 if v >= 32768 else v
 

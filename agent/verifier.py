@@ -6,13 +6,16 @@ Performs post-execution verification by comparing the expected actuator
 state (derived from each executed plan step) against the observed actuator
 state (queried from ActuatorSimulator).
 
-SIMULATION BOUNDARY
--------------------
-All verification in this module is performed against the ActuatorSimulator's
-in-memory state dictionary. This confirms that the software path correctly
-drove the actuator model. It does NOT verify physical hardware state (GPIO
-pin voltage, relay coil continuity, etc.). This distinction must be clearly
-stated in any publication citing closed-loop verification.
+VERIFICATION LEVELS (§4.10)
+--------------------------
+Level 1 — software state: with ActuatorSimulator the observed state is the
+          simulator's in-memory state (is_simulation=True).
+Level 2 — GPIO read-back: with HardwareActuatorWriter the observed state is
+          read from the output pin with GPIO.input() (method GPIO_READBACK,
+          is_simulation=False). This proves the pin was driven, not that the
+          LED/buzzer/relay physically worked — that needs current sensing.
+Deferred steps (RAD CRITICAL tier) are reported as SKIPPED, not FAIL: they
+were intentionally not executed and are re-attempted next cycle.
 
 Usage:
     verifier = Verifier()
@@ -35,6 +38,7 @@ logger = get_logger("Verifier")
 class VerificationMethod(Enum):
     """Describes what was compared in a verification check."""
     ACTUATOR_STATE = "ACTUATOR_STATE"  # Commanded state vs observed actuator state
+    GPIO_READBACK  = "GPIO_READBACK"   # Commanded state vs physical pin level
     ALERT_LOG      = "ALERT_LOG"       # Alert expected → alert log entry present
     NOT_APPLICABLE = "NOT_APPLICABLE"  # Step type (LOG, WAIT, VERIFY) has no state to check
 
@@ -177,16 +181,28 @@ class Verifier:
         t_report_start = time.time()
         results: List[VerificationResult] = []
 
-        # Build a map of step_id → step execution outcome for failed-step annotation
-        failed_step_ids = set()
-        for sr in exec_result.step_results:
-            from agent.executor import StepOutcome
-            if sr.outcome == StepOutcome.FAILED:
-                # Normalise split step IDs (e.g. "S1_SPLIT" → "S1")
-                base_id = sr.step_id.replace("_SPLIT", "").replace("_WARN", "")
-                failed_step_ids.add(base_id)
+        from agent.executor import StepOutcome
 
+        # base step id → outcome of its most recent execution in this plan
+        outcomes: Dict[str, Any] = {}
+        for sr in exec_result.step_results:
+            if getattr(sr, "carried_over", False):
+                continue
+            base_id = getattr(sr, "base_step_id", "") or (
+                sr.step_id.replace("_SPLIT", "").replace("_WARN", "")
+                .replace("_DEFERRED", "").replace("_EXPIRED", "")
+            )
+            outcomes[base_id] = sr.outcome
+        failed_step_ids = {k for k, v in outcomes.items() if v == StepOutcome.FAILED}
+        deferred_step_ids = {k for k, v in outcomes.items() if v == StepOutcome.SKIPPED}
+
+        physical = bool(getattr(actuator_sim, "is_physical", False)) and hasattr(actuator_sim, "read_back")
         all_states = actuator_sim.get_all_states()
+
+        def observe(actuator_id: str) -> Optional[str]:
+            if physical:
+                return actuator_sim.read_back(actuator_id)
+            return all_states.get(actuator_id)
 
         for step in plan.steps:
             t0 = time.time()
@@ -213,10 +229,22 @@ class Verifier:
                 method = VerificationMethod.ALERT_LOG
             else:
                 actuator_id = step.target.lower()
-                method = VerificationMethod.ACTUATOR_STATE
+                method = VerificationMethod.GPIO_READBACK if physical else VerificationMethod.ACTUATOR_STATE
 
-            expected_state = _COMMAND_TO_EXPECTED_STATE.get(step.command.upper())
-            observed_state = all_states.get(actuator_id)
+            if step.step_id in deferred_step_ids:
+                results.append(VerificationResult(
+                    plan_id=plan.plan_id, step_id=step.step_id, actuator_id=actuator_id,
+                    expected_state=None, observed_state=None,
+                    status=VerificationStatus.SKIPPED, method=method,
+                    notes="Step deferred by RAD (CRITICAL resources) — re-attempted next cycle",
+                    latency_ms=(time.time() - t0) * 1000, timestamp=time.time(),
+                    is_simulation=not physical,
+                ))
+                continue
+
+            command = "ALERT" if step.action_type == "ALERT" else step.command.upper()
+            expected_state = _COMMAND_TO_EXPECTED_STATE.get(command)
+            observed_state = observe(actuator_id)
 
             # Was this step marked as FAILED by the executor?
             step_failed = step.step_id in failed_step_ids
@@ -234,6 +262,7 @@ class Verifier:
                     notes=f"Unknown command {step.command!r} — cannot derive expected state",
                     latency_ms=(time.time() - t0) * 1000,
                     timestamp=time.time(),
+                    is_simulation=not physical,
                 ))
                 continue
 
@@ -247,12 +276,16 @@ class Verifier:
                     observed_state=None,
                     status=VerificationStatus.FAIL,
                     method=method,
-                    notes=f"Actuator {actuator_id!r} not found in simulator state",
+                    notes=(f"Actuator {actuator_id!r} state could not be read"
+                           + (" (not fitted / pin not readable)" if physical else " from simulator")),
                     latency_ms=(time.time() - t0) * 1000,
                     timestamp=time.time(),
+                    is_simulation=not physical,
                 ))
                 continue
 
+            tag = "GPIO-READBACK" if physical and method != VerificationMethod.ALERT_LOG else (
+                "SOFTWARE-LOG" if physical else "SIMULATION")
             passed = (observed_state.upper() == expected_state.upper())
             status = VerificationStatus.PASS if passed else VerificationStatus.FAIL
 
@@ -264,12 +297,12 @@ class Verifier:
                 status = VerificationStatus.FAIL
             elif passed:
                 notes = (
-                    f"[SIMULATION] {actuator_id} in expected state {expected_state} "
+                    f"[{tag}] {actuator_id} in expected state {expected_state} "
                     f"(observed: {observed_state})"
                 )
             else:
                 notes = (
-                    f"[SIMULATION] State mismatch — "
+                    f"[{tag}] State mismatch — "
                     f"expected {expected_state}, observed {observed_state}"
                 )
 
@@ -284,6 +317,7 @@ class Verifier:
                 notes=notes,
                 latency_ms=(time.time() - t0) * 1000,
                 timestamp=time.time(),
+                is_simulation=not physical,
             ))
 
         # Aggregate
@@ -293,13 +327,14 @@ class Verifier:
         checked_count = passed_count + failed_count
         failures      = [r.step_id for r in results if r.status == VerificationStatus.FAIL]
 
-        overall_success = (failed_count == 0 and checked_count > 0)
+        overall_success = (failed_count == 0 and (checked_count > 0 or skipped_count > 0 or not plan.steps))
         total_latency   = (time.time() - t_report_start) * 1000
 
         level = logger.info if overall_success else logger.warning
         level(
-            "[verifier] Plan %s | ✅ %d passed | ❌ %d failed | ⏭ %d skipped | %.1f ms [SIMULATION]",
+            "[verifier] Plan %s | ✅ %d passed | ❌ %d failed | ⏭ %d skipped | %.1f ms [%s]",
             plan.plan_id, passed_count, failed_count, skipped_count, total_latency,
+            "GPIO read-back" if physical else "SIMULATION",
         )
 
         return VerificationReport(
@@ -312,4 +347,5 @@ class Verifier:
             verification_failures=failures,
             results=results,
             total_latency_ms=total_latency,
+            is_simulation=not physical,
         )

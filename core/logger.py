@@ -1,8 +1,9 @@
 import logging
 import os
 import json
+import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from typing import Any, Dict, Optional
 from rich.console import Console
@@ -22,7 +23,17 @@ custom_theme = Theme({
     "bench":    "bright_green",
 })
 
+# Windows consoles/pipes default to cp1252, which cannot encode the emoji in
+# log messages; switch the standard streams to UTF-8 (no-op on the Pi).
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        if _stream is not None and (getattr(_stream, "encoding", "") or "").lower().replace("-", "") != "utf8":
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
+
 console = Console(theme=custom_theme)
+CONSOLE_LOG_LEVEL = os.environ.get("AGENTEDGE_LOG_LEVEL", "INFO").upper()
 
 
 def get_logger(name: str, log_dir: str = "logs") -> logging.Logger:
@@ -41,7 +52,7 @@ def get_logger(name: str, log_dir: str = "logs") -> logging.Logger:
         markup=True,
         rich_tracebacks=True,
     )
-    console_handler.setLevel(logging.DEBUG)
+    console_handler.setLevel(getattr(logging, CONSOLE_LOG_LEVEL, logging.INFO))
     logger.addHandler(console_handler)
 
     log_file = os.path.join(log_dir, f"{name.replace('.', '_')}.log")
@@ -79,20 +90,20 @@ class AgentEventLogger:
         energy_mj: Optional[float] = None,
     ) -> None:
         event = {
-            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "session_id": self.session_id,
             "event_type": event_type,
             "data": data,
             "measurements": {
-                "latency_ms": round(latency_ms, 3) if latency_ms else None,
-                "ram_percent": round(ram_percent, 2) if ram_percent else None,
-                "energy_mj": round(energy_mj, 4) if energy_mj else None,
+                "latency_ms": round(latency_ms, 3) if latency_ms is not None else None,
+                "ram_percent": round(ram_percent, 2) if ram_percent is not None else None,
+                "energy_mj": round(energy_mj, 4) if energy_mj is not None else None,
             },
         }
         self._events.append(event)
 
         with open(self.event_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(event) + "\n")
+            f.write(json.dumps(event, default=str) + "\n")
 
     def get_session_summary(self) -> Dict[str, Any]:
         if not self._events:

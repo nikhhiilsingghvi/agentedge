@@ -34,7 +34,21 @@ class ActuatorResult:
             "timestamp": self.timestamp,
         }
 
+# Safe state driven by the watchdog and the ABORT path (no LLM involved)
+SAFE_STATE_COMMANDS = (
+    ("relay",   "OFF"),
+    ("buzzer",  "ON"),
+    ("led_red", "ON"),
+    ("led_grn", "OFF"),
+    ("led_yel", "OFF"),
+)
+
+
 class ActuatorSimulator:
+    """Software model of the six actuators. is_physical=False."""
+
+    is_physical = False
+
     def __init__(self, sensor_simulator=None):
         self._sensor_sim = sensor_simulator
         self._states = {
@@ -144,6 +158,18 @@ class ActuatorSimulator:
 
     def get_all_states(self) -> dict:
         return {k: v.value for k, v in self._states.items()}
+
+    def read_back(self, actuator_id: str) -> Optional[str]:
+        """Observed state of one actuator (software model in simulation)."""
+        state = self._states.get(actuator_id)
+        return state.value if state else None
+
+    def available_actuators(self) -> set:
+        return set(self._states)
+
+    def safe_state(self) -> list:
+        """Drive every output to the safe state. Used by watchdog / abort."""
+        return [self.execute(a, c) for a, c in SAFE_STATE_COMMANDS]
 
     @property
     def alert_log(self) -> list:

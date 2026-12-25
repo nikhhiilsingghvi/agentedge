@@ -15,6 +15,7 @@ from config.settings import (
     SIMULATION_MODE,
 )
 from core.logger import get_logger
+from sensors.thresholds import classify_status
 
 logger = get_logger("SensorSimulator")
 
@@ -64,6 +65,14 @@ _FAILURE_REASON_MAP: Dict[str, Dict[str, str]] = {
     },
 }
 
+SENSOR_READ_METHOD: Dict[str, str] = {
+    "mpu6050": "read_vibration",
+    "dht22":   "read_temperature",
+    "ina219":  "read_current",
+    "hcsr04":  "read_distance",
+    "mq135":   "read_gas",
+}
+
 _DEFAULT_FAILURE_REASON: Dict[str, str] = {
     "mpu6050": "I2C bus timeout — no response from 0x68",
     "dht22":   "DHT22 checksum error — bad data received",
@@ -110,24 +119,53 @@ class SensorReading:
 
 
 class SensorSimulator:
-    def __init__(self):
+    """
+    Physics-flavoured simulator for the five sensors.
+
+    deterministic=True (used by the benchmark and experiments) disables the
+    two sources of run-to-run variation that are not part of a task:
+    spontaneous random sensor failures and the slow drift of the machine into
+    a DEGRADING/FAULT state. Noise is drawn from a seeded generator.
+    """
+
+    def __init__(self, deterministic: bool = False, seed: Optional[int] = None):
         self._start_time = time.time()
         self._machine_state = "NORMAL"
         self._fault_countdown = 0
         self._degradation_factor = 1.0
+        self._deterministic = deterministic
+        self._rng = random.Random(seed)
+        # Simulated time base for waveforms: wall clock normally, but a
+        # sample counter in deterministic mode so equal seeds give equal values.
+        self._mpu_samples = 0
 
         # Maps sensor_id -> failure_type string (e.g. "TIMEOUT", "DISCONNECT")
         self._sensor_failures: Dict[str, str] = {}
+        # sensor_id -> remaining failing reads for transient failures (None = persistent)
+        self._failure_reads_left: Dict[str, Optional[int]] = {}
 
         # Phase 1: Deterministic forced readings for benchmark tasks
         # sensor_id -> exact float value overriding random simulation
         self._forced_readings: Dict[str, float] = {}
 
-        self._next_fault_time = time.time() + random.uniform(15, 45)
+        self._next_fault_time = time.time() + self._rng.uniform(15, 45)
 
-        logger.info("[simulator] Sensor simulator started — machine state: NORMAL")
-        logger.info("[simulator] Fault injection scheduled in ~%.0f seconds",
-                    self._next_fault_time - time.time())
+        logger.info("[simulator] Sensor simulator started — machine state: NORMAL%s",
+                    " (deterministic)" if deterministic else "")
+        if not deterministic:
+            logger.info("[simulator] Fault injection scheduled in ~%.0f seconds",
+                        self._next_fault_time - time.time())
+
+    def set_deterministic(self, enabled: bool, seed: Optional[int] = None) -> None:
+        """Turn spontaneous failures and machine drift off (True) or on (False)."""
+        self._deterministic = enabled
+        if seed is not None:
+            self._rng.seed(seed)
+        logger.debug("[simulator] deterministic=%s seed=%s", enabled, seed)
+
+    @property
+    def deterministic(self) -> bool:
+        return self._deterministic
 
     # ── Phase 1: Deterministic Reading Injection ──────────────────────────────
 
@@ -152,14 +190,18 @@ class SensorSimulator:
         """
         self._forced_readings.clear()
         self._sensor_failures.clear()
+        self._failure_reads_left.clear()
         self._machine_state = "NORMAL"
         self._degradation_factor = 1.0
-        self._next_fault_time = time.time() + random.uniform(15, 45)
+        self._mpu_samples = 0
+        self._next_fault_time = time.time() + self._rng.uniform(15, 45)
         logger.debug("[simulator] Sensor simulator state fully reset")
 
     # ── Machine State ─────────────────────────────────────────────────────────
 
     def _update_machine_state(self) -> None:
+        if self._deterministic:
+            return
         now = time.time()
 
         if self._machine_state == "NORMAL":
@@ -181,7 +223,7 @@ class SensorSimulator:
     def inject_recovery(self) -> None:
         self._machine_state = "NORMAL"
         self._degradation_factor = 1.0
-        self._next_fault_time = time.time() + random.uniform(20, 60)
+        self._next_fault_time = time.time() + self._rng.uniform(20, 60)
         logger.info("[simulator] ✅ Machine recovered — next fault in ~%.0f seconds",
                     self._next_fault_time - time.time())
 
@@ -191,21 +233,28 @@ class SensorSimulator:
         self,
         sensor_id: str,
         failure_type: str = "TIMEOUT",
+        fail_reads: Optional[int] = None,
     ) -> None:
         """
-        Inject a sensor failure of a specific type for benchmark task D.
+        Inject a sensor failure of a specific type (benchmark category D,
+        fault-injection experiments).
 
         Args:
             sensor_id:    One of mpu6050, dht22, ina219, hcsr04, mq135
             failure_type: TIMEOUT | DISCONNECT | BAD_DATA | BUS_ERROR | UNKNOWN
-                          Default TIMEOUT for backward compatibility.
+            fail_reads:   None → persistent failure (until restore_sensor()).
+                          N    → transient: the next N reads fail, then the
+                                 sensor recovers by itself.
         """
         self._sensor_failures[sensor_id] = failure_type.upper()
-        logger.warning("[simulator] Sensor FAILURE injected: %s | Type: %s",
-                       sensor_id, failure_type.upper())
+        self._failure_reads_left[sensor_id] = fail_reads
+        logger.warning("[simulator] Sensor FAILURE injected: %s | Type: %s | %s",
+                       sensor_id, failure_type.upper(),
+                       "persistent" if fail_reads is None else f"transient ({fail_reads} reads)")
 
     def restore_sensor(self, sensor_id: str) -> None:
         self._sensor_failures.pop(sensor_id, None)
+        self._failure_reads_left.pop(sensor_id, None)
         logger.info("[simulator] Sensor restored: %s", sensor_id)
 
     def _get_failure_reason(self, sensor_id: str) -> Optional[str]:
@@ -217,15 +266,21 @@ class SensorSimulator:
         """
         if sensor_id in self._sensor_failures:
             failure_type = self._sensor_failures[sensor_id]
+            left = self._failure_reads_left.get(sensor_id)
+            if left is not None:
+                if left <= 0:
+                    self.restore_sensor(sensor_id)
+                    return None
+                self._failure_reads_left[sensor_id] = left - 1
             return _FAILURE_REASON_MAP.get(sensor_id, {}).get(
                 failure_type,
                 _DEFAULT_FAILURE_REASON.get(sensor_id, "sensor error"),
             )
         # Don't inject spontaneous failures when a forced reading is active —
         # tests and benchmark scenarios need deterministic sensor values.
-        if sensor_id in self._forced_readings:
+        if sensor_id in self._forced_readings or self._deterministic:
             return None
-        if random.random() < SIM_SENSOR_FAILURE_PROB:
+        if self._rng.random() < SIM_SENSOR_FAILURE_PROB:
             logger.warning("[simulator] Spontaneous sensor failure: %s", sensor_id)
             return _DEFAULT_FAILURE_REASON.get(sensor_id, "spontaneous error")
         return None
@@ -248,19 +303,21 @@ class SensorSimulator:
         if "mpu6050" in self._forced_readings:
             val = self._forced_readings["mpu6050"]
         else:
-            t = time.time() - self._start_time
-            base_noise = random.gauss(0, 0.08)
+            if self._deterministic:
+                t = self._mpu_samples * 0.5      # 0.5 s per simulated sample
+                self._mpu_samples += 1
+            else:
+                t = time.time() - self._start_time
+            base_noise = self._rng.gauss(0, 0.08)
             if self._machine_state == "NORMAL":
                 val = 0.4 + 0.1 * math.sin(2 * math.pi * t / 5) + base_noise
             elif self._machine_state == "DEGRADING":
                 val = 0.4 * self._degradation_factor + 0.3 * math.sin(2 * math.pi * t / 2) + abs(base_noise)
             else:
-                val = 3.2 + random.uniform(0.1, 0.8) + abs(base_noise)
+                val = 3.2 + self._rng.uniform(0.1, 0.8) + abs(base_noise)
 
         val = max(0.0, val)
-        status = (SensorStatus.FAULT if val >= VIBRATION_CRITICAL
-                  else SensorStatus.WARN if val >= VIBRATION_WARNING_MAX
-                  else SensorStatus.OK)
+        status = classify_status("mpu6050", val)
 
         return SensorReading(
             sensor_id="mpu6050", sensor_type="vibration",
@@ -285,22 +342,20 @@ class SensorSimulator:
         else:
             ambient = 28.0
             if self._machine_state == "NORMAL":
-                val = ambient + random.gauss(0, 0.5)
+                val = ambient + self._rng.gauss(0, 0.5)
             elif self._machine_state == "DEGRADING":
-                val = ambient + (self._degradation_factor - 1.0) * 18.0 + random.gauss(0, 0.8)
+                val = ambient + (self._degradation_factor - 1.0) * 18.0 + self._rng.gauss(0, 0.8)
             else:
-                val = 62.0 + random.uniform(0, 5.0)
+                val = 62.0 + self._rng.uniform(0, 5.0)
 
         val = max(15.0, val)
-        status = (SensorStatus.FAULT if val >= TEMPERATURE_CRITICAL
-                  else SensorStatus.WARN if val >= TEMPERATURE_WARNING_MAX
-                  else SensorStatus.OK)
+        status = classify_status("dht22", val)
 
         return SensorReading(
             sensor_id="dht22", sensor_type="temperature",
             value=round(val, 2), unit="Celsius",
             status=status, timestamp=time.time(),
-            raw_data={"temperature_c": round(val, 2), "humidity_pct": round(45.0 + random.gauss(0, 2), 1)},
+            raw_data={"temperature_c": round(val, 2), "humidity_pct": round(45.0 + self._rng.gauss(0, 2), 1)},
         )
 
     def read_current(self) -> SensorReading:
@@ -318,18 +373,16 @@ class SensorSimulator:
             val = self._forced_readings["ina219"]
         else:
             if self._machine_state == "NORMAL":
-                val = 0.8 + random.gauss(0, 0.05)
+                val = 0.8 + self._rng.gauss(0, 0.05)
             elif self._machine_state == "DEGRADING":
-                val = 0.8 + (self._degradation_factor - 1.0) * 0.7 + random.gauss(0, 0.08)
+                val = 0.8 + (self._degradation_factor - 1.0) * 0.7 + self._rng.gauss(0, 0.08)
             else:
-                val = 2.3 + random.uniform(0, 0.4)
+                val = 2.3 + self._rng.uniform(0, 0.4)
 
         val = max(0.0, val)
-        voltage = 12.0 + random.gauss(0, 0.1)
+        voltage = 12.0 + self._rng.gauss(0, 0.1)
         power_w = val * voltage
-        status = (SensorStatus.FAULT if val >= CURRENT_CRITICAL
-                  else SensorStatus.WARN if val >= CURRENT_WARNING_MAX
-                  else SensorStatus.OK)
+        status = classify_status("ina219", val)
 
         return SensorReading(
             sensor_id="ina219", sensor_type="current",
@@ -351,15 +404,12 @@ class SensorSimulator:
 
         if "hcsr04" in self._forced_readings:
             val = self._forced_readings["hcsr04"]
-            status = (SensorStatus.FAULT if val < DISTANCE_JAM_THRESHOLD
-                      else SensorStatus.OK)
         else:
-            if self._machine_state == "FAULT" and random.random() < 0.7:
-                val = random.uniform(4.0, 9.5)
-                status = SensorStatus.FAULT
+            if self._machine_state == "FAULT" and self._rng.random() < 0.7:
+                val = self._rng.uniform(4.0, 9.5)
             else:
-                val = random.uniform(22.0, 38.0)
-                status = SensorStatus.OK
+                val = self._rng.uniform(22.0, 38.0)
+        status = classify_status("hcsr04", val)
 
         return SensorReading(
             sensor_id="hcsr04", sensor_type="distance",
@@ -383,16 +433,14 @@ class SensorSimulator:
             val = self._forced_readings["mq135"]
         else:
             if self._machine_state == "NORMAL":
-                val = 120.0 + random.gauss(0, 15)
+                val = 120.0 + self._rng.gauss(0, 15)
             elif self._machine_state == "DEGRADING":
-                val = 120.0 + (self._degradation_factor - 1.0) * 160.0 + random.gauss(0, 20)
+                val = 120.0 + (self._degradation_factor - 1.0) * 160.0 + self._rng.gauss(0, 20)
             else:
-                val = 420.0 + random.uniform(0, 80)
+                val = 420.0 + self._rng.uniform(0, 80)
 
         val = max(50.0, val)
-        status = (SensorStatus.FAULT if val >= GAS_CRITICAL
-                  else SensorStatus.WARN if val >= GAS_WARNING_MAX
-                  else SensorStatus.OK)
+        status = classify_status("mq135", val)
 
         return SensorReading(
             sensor_id="mq135", sensor_type="gas",
@@ -400,6 +448,24 @@ class SensorSimulator:
             status=status, timestamp=time.time(),
             raw_data={"ppm": round(val, 1), "adc_raw": int(val * 3.1)},
         )
+
+    def injected_failure_reason(self, sensor_id: str) -> Optional[str]:
+        """
+        Failure reason if an *injected* failure is active for this sensor
+        (consumes one read of a transient failure), else None. Never reports
+        spontaneous random failures — used by the hybrid reader so injected
+        faults behave identically for real and simulated sensors.
+        """
+        if sensor_id not in self._sensor_failures:
+            return None
+        return self._get_failure_reason(sensor_id)
+
+    def has_injected_failure(self, sensor_id: str) -> bool:
+        return sensor_id in self._sensor_failures
+
+    def read_sensor(self, sensor_id: str) -> SensorReading:
+        """Read one sensor by id (mpu6050, dht22, ina219, hcsr04, mq135)."""
+        return getattr(self, SENSOR_READ_METHOD[sensor_id])()
 
     def read_all(self) -> Dict[str, SensorReading]:
         readings = {

@@ -9,10 +9,19 @@ Available physical outputs (Raspberry Pi 4, BCM numbering):
   GPIO 25 — LED green
   GPIO 12 — LED yellow
 
-NOT available / NOT implemented:
-  relay  — No relay module present; returns explicit failure instead of
-            silently reporting success.
+Optional / not available:
+  relay  — Not fitted in the current setup: relay commands return an explicit
+           failure. Set RELAY_GPIO_PIN (BCM) once a relay module with a proper
+           transistor/opto driver is connected (RELAY_ACTIVE_HIGH selects the
+           coil polarity).
   ble    — No hardware BLE module; BLE ALERT is logged only (software).
+
+Verification level 2 (read-back)
+---------------------------------
+read_back() reads the actual level of the output pin with GPIO.input(),
+which on the Pi returns the state of the output latch. This confirms the
+pin was driven; it does not prove the LED/buzzer itself works (that needs
+current sensing, e.g. an INA219 in series — verification level 3).
 
 Wiring notes
 -------------
@@ -55,7 +64,8 @@ from __future__ import annotations
 import time
 from typing import Optional
 
-from actuators.simulator import ActuatorResult, ActuatorState
+from actuators.simulator import ActuatorResult, ActuatorState, SAFE_STATE_COMMANDS
+from config import settings as cfg
 from config.settings import GPIO_PIN_MAP, AGENT_MODE
 from core.logger import get_logger
 
@@ -70,6 +80,21 @@ except (ImportError, RuntimeError):
     _GPIO_AVAILABLE = False
 
 _GPIO_INITIALIZED = False   # module-level flag so repeated init is idempotent
+
+
+def _output_pins() -> dict:
+    """All GPIO outputs this writer drives (relay only if configured)."""
+    pins = dict(GPIO_PIN_MAP)
+    if cfg.RELAY_GPIO_PIN is not None:
+        pins["relay"] = cfg.RELAY_GPIO_PIN
+    return pins
+
+
+def _relay_level(command: str):
+    on = command == "ON"
+    if not cfg.RELAY_ACTIVE_HIGH:
+        on = not on
+    return _GPIO.HIGH if on else _GPIO.LOW
 
 
 def _init_gpio() -> Optional[str]:
@@ -89,14 +114,15 @@ def _init_gpio() -> Optional[str]:
     try:
         _GPIO.setmode(_GPIO.BCM)
         _GPIO.setwarnings(False)
-        for name, pin in GPIO_PIN_MAP.items():
-            _GPIO.setup(pin, _GPIO.OUT, initial=_GPIO.LOW)
-            logger.debug("[hw-gpio] Pin %d (%s) configured as OUTPUT, initial LOW", pin, name)
+        for name, pin in _output_pins().items():
+            initial = _relay_level("OFF") if name == "relay" else _GPIO.LOW
+            _GPIO.setup(pin, _GPIO.OUT, initial=initial)
+            logger.debug("[hw-gpio] Pin %d (%s) configured as OUTPUT", pin, name)
         # Turn green LED on at startup (normal-operation indicator)
         if "led_grn" in GPIO_PIN_MAP:
             _GPIO.output(GPIO_PIN_MAP["led_grn"], _GPIO.HIGH)
         _GPIO_INITIALIZED = True
-        logger.info("[hw-gpio] GPIO initialised — BCM mode, %d pins configured", len(GPIO_PIN_MAP))
+        logger.info("[hw-gpio] GPIO initialised — BCM mode, %d pins configured", len(_output_pins()))
         return None
     except Exception as exc:  # noqa: BLE001
         return f"GPIO init failed: {exc}"
@@ -108,8 +134,8 @@ def _cleanup_gpio() -> None:
     if not _GPIO_AVAILABLE or not _GPIO_INITIALIZED:
         return
     try:
-        for pin in GPIO_PIN_MAP.values():
-            _GPIO.output(pin, _GPIO.LOW)
+        for name, pin in _output_pins().items():
+            _GPIO.output(pin, _relay_level("OFF") if name == "relay" else _GPIO.LOW)
         _GPIO.cleanup()
         _GPIO_INITIALIZED = False
         logger.info("[hw-gpio] GPIO cleanup complete — all outputs LOW")
@@ -118,8 +144,11 @@ def _cleanup_gpio() -> None:
 
 
 # ── Allowed actuators and commands ────────────────────────────────────────────
-_GPIO_ACTUATORS = set(GPIO_PIN_MAP.keys())   # buzzer, led_red, led_grn, led_yel
 _VALID_COMMANDS = {"ON", "OFF"}
+
+
+def _gpio_actuators() -> set:
+    return set(_output_pins().keys())   # buzzer, led_red, led_grn, led_yel (+ relay)
 
 
 class HardwareActuatorWriter:
@@ -133,13 +162,12 @@ class HardwareActuatorWriter:
       cleanup()
     """
 
+    is_physical = True
+
     def __init__(self, sensor_simulator=None) -> None:
         # sensor_simulator param accepted for API compatibility but unused
-        self._states: dict[str, ActuatorState] = {
-            k: ActuatorState.OFF for k in _GPIO_ACTUATORS
-        }
-        self._states["led_grn"] = ActuatorState.ON   # default: green = ON
-        self._states["ble"] = ActuatorState.OFF
+        self._states: dict[str, ActuatorState] = {}
+        self._reset_state_map()
         self._alert_log: list = []
 
         self._init_error: Optional[str] = _init_gpio()
@@ -156,8 +184,8 @@ class HardwareActuatorWriter:
     ) -> ActuatorResult:
         t0 = time.time()
 
-        # ── relay: not available ──────────────────────────────────────────────
-        if actuator_id == "relay":
+        # ── relay: not available unless RELAY_GPIO_PIN is configured ─────────
+        if actuator_id == "relay" and cfg.RELAY_GPIO_PIN is None:
             return ActuatorResult(
                 actuator_id=actuator_id,
                 command=command,
@@ -187,7 +215,7 @@ class HardwareActuatorWriter:
             )
 
         # ── GPIO actuators ────────────────────────────────────────────────────
-        if actuator_id not in _GPIO_ACTUATORS:
+        if actuator_id not in _gpio_actuators():
             return ActuatorResult(
                 actuator_id=actuator_id, command=command, success=False,
                 latency_ms=(time.time() - t0) * 1000,
@@ -215,8 +243,11 @@ class HardwareActuatorWriter:
                 timestamp=time.time(),
             )
 
-        pin = GPIO_PIN_MAP[actuator_id]
-        level = _GPIO.HIGH if command == "ON" else _GPIO.LOW
+        pin = _output_pins()[actuator_id]
+        if actuator_id == "relay":
+            level = _relay_level(command)
+        else:
+            level = _GPIO.HIGH if command == "ON" else _GPIO.LOW
         new_state = ActuatorState.ON if command == "ON" else ActuatorState.OFF
 
         try:
@@ -262,6 +293,47 @@ class HardwareActuatorWriter:
 
     def get_all_states(self) -> dict:
         return {k: v.value for k, v in self._states.items()}
+
+    def _reset_state_map(self) -> None:
+        self._states = {k: ActuatorState.OFF for k in _gpio_actuators()}
+        self._states["led_grn"] = ActuatorState.ON   # default: green = ON
+        self._states["ble"] = ActuatorState.OFF
+
+    def reset_state(self) -> None:
+        """Return all outputs to the default state (benchmark task isolation)."""
+        for actuator_id in _gpio_actuators():
+            default = "ON" if actuator_id == "led_grn" else "OFF"
+            if not self._init_error:
+                self.execute(actuator_id, default)
+        self._reset_state_map()
+        self._alert_log.clear()
+
+    def available_actuators(self) -> set:
+        return _gpio_actuators() | {"ble"}
+
+    def read_back(self, actuator_id: str) -> Optional[str]:
+        """
+        Physical read-back of an output pin (verification level 2).
+        Returns "ON"/"OFF" from GPIO.input(), the software state for BLE, or
+        None if the pin cannot be read.
+        """
+        if actuator_id == "ble":
+            return self._states.get("ble", ActuatorState.OFF).value
+        pins = _output_pins()
+        if actuator_id not in pins or self._init_error or not _GPIO_AVAILABLE:
+            return None
+        try:
+            level = _GPIO.input(pins[actuator_id])
+        except Exception:  # noqa: BLE001  (stub without input(), pin not set up)
+            return None
+        on = bool(level)
+        if actuator_id == "relay" and not cfg.RELAY_ACTIVE_HIGH:
+            on = not on
+        return "ON" if on else "OFF"
+
+    def safe_state(self) -> list:
+        """Drive every output to the safe state (watchdog / abort path)."""
+        return [self.execute(a, c) for a, c in SAFE_STATE_COMMANDS]
 
     @property
     def alert_log(self) -> list:

@@ -280,7 +280,7 @@ class TestHybridSensorReader:
         import config.settings as cs
         importlib.reload(cs)
         from sensors.hardware_reader import HybridSensorReader
-        self.reader = HybridSensorReader()
+        self.reader = HybridSensorReader(deterministic=True)  # no random dropouts
 
     def test_read_all_returns_five_sensors(self):
         readings = self.reader.read_all()
